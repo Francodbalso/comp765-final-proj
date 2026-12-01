@@ -1,0 +1,101 @@
+"""Functional, on-device replay buffer (one per seed; vmap over seeds).
+
+Besides the usual transition fields it can store the simulator coordinates (q, qd) of
+the state each observation came from. That lets later code restart true-simulator
+rollouts from replay-buffer states, e.g. to compare world-model rollouts against
+ground truth from the same start states.
+"""
+
+from __future__ import annotations
+
+from typing import Dict
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from flax import struct
+
+from wmstab.agents.base import Batch
+
+
+@struct.dataclass
+class ReplayBuffer:
+    obs: jax.Array          # [C, obs_dim]
+    action: jax.Array       # [C, act_dim]
+    reward: jax.Array       # [C]
+    mask: jax.Array         # [C] 0 at true terminations
+    next_obs: jax.Array     # [C, obs_dim]
+    done: jax.Array         # [C] 1 where the episode ended (termination or time limit)
+    q: jax.Array            # [C, nq]  (nq = 0 when sim state is not stored)
+    qd: jax.Array           # [C, nqd]
+    ptr: jax.Array          # next write index
+    size: jax.Array         # number of valid entries
+
+    @property
+    def capacity(self) -> int:
+        return self.reward.shape[-1]
+
+
+def buffer_init(capacity: int, obs_dim: int, act_dim: int, nq: int = 0, nqd: int = 0) -> ReplayBuffer:
+    z = lambda *shape: jnp.zeros((capacity, *shape), jnp.float32)
+    return ReplayBuffer(
+        obs=z(obs_dim), action=z(act_dim), reward=z(), mask=z(), next_obs=z(obs_dim), done=z(),
+        q=z(nq), qd=z(nqd), ptr=jnp.int32(0), size=jnp.int32(0),
+    )
+
+
+def buffer_add(buf: ReplayBuffer, tr: Dict[str, jax.Array]) -> ReplayBuffer:
+    """Insert one transition. `tr` keys match the ReplayBuffer array fields."""
+    i = buf.ptr
+    fields = {k: getattr(buf, k).at[i].set(v) for k, v in tr.items()}
+    return buf.replace(
+        **fields,
+        ptr=(i + 1) % buf.capacity,
+        size=jnp.minimum(buf.size + 1, buf.capacity),
+    )
+
+
+def buffer_sample(buf: ReplayBuffer, key: jax.Array, batch_size: int) -> Batch:
+    idx = jax.random.randint(key, (batch_size,), 0, buf.size)
+    return Batch(
+        obs=buf.obs[idx], action=buf.action[idx], reward=buf.reward[idx],
+        mask=buf.mask[idx], next_obs=buf.next_obs[idx],
+    )
+
+
+_ARRAY_FIELDS = ("obs", "action", "reward", "mask", "next_obs", "done", "q", "qd")
+
+
+def buffer_save(buf: ReplayBuffer, path) -> None:
+    """Save a (possibly seed-batched) buffer, keeping only the filled entries.
+
+    Entries are written in insertion order (oldest first), so a full ring buffer is
+    unrolled and the saved arrays have `ptr == size` semantics.
+    """
+    host = jax.device_get(buf)
+    size = int(np.max(host.size))
+    ptr = int(np.max(host.ptr))
+    cap = host.reward.shape[-1]
+    order = np.arange(size) if size < cap else (np.arange(cap) + ptr) % cap
+    arrays = {k: np.take(getattr(host, k), order, axis=-1 if k in ("reward", "mask", "done") else -2)
+              for k in _ARRAY_FIELDS}
+    np.savez(path, size=size, **arrays)
+
+
+def buffer_load(path, capacity: int | None = None) -> ReplayBuffer:
+    """Load a buffer saved by `buffer_save` (seed axis preserved if present)."""
+    data = np.load(path)
+    size = int(data["size"])
+    capacity = capacity or size
+    if capacity < size:
+        raise ValueError(f"capacity {capacity} < stored size {size}")
+
+    def pad(x, time_axis):
+        width = [(0, 0)] * x.ndim
+        width[time_axis] = (0, capacity - size)
+        return jnp.asarray(np.pad(x, width))
+
+    fields = {k: pad(data[k], -1 if k in ("reward", "mask", "done") else -2) for k in _ARRAY_FIELDS}
+    lead = data["reward"].shape[:-1]  # seed axis, if any
+    ptr = jnp.full(lead, size % capacity, jnp.int32)
+    return ReplayBuffer(**fields, ptr=ptr, size=jnp.full(lead, size, jnp.int32))

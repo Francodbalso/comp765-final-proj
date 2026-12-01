@@ -1,0 +1,34 @@
+[project]
+name = "wmstab"
+version = "0.1.0"
+description = "World-model rollouts for post-update-return-aware policy stabilization (COMP 765 final project)"
+requires-python = ">=3.12"
+# Core numerical stack is pinned to the versions tested locally so that the Mac (CPU)
+# and Compute Canada (GPU) environments run identical physics and learner code.
+dependencies = [
+    "jax==0.12.1",
+    "brax==0.14.2",
+    "mujoco==4.0.1",
+    "mujoco-mjx==4.0.1",
+    "flax==0.12.12",
+    "optax==0.2.9",
+    "numpy",
+    "wandb",
+    "tyro",
+]
+
+[project.optional-dependencies]
+# Linux + NVIDIA GPU (Compute Canada). Installs jaxlib with bundled CUDA 12 libraries.
+cuda = ["jax[cuda12]==0.12.1"]
+dev = ["pytest"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["wmstab*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["ignore::UserWarning"]
