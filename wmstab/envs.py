@@ -37,26 +37,29 @@ def apply_physics(sys, physics: PhysicsConfig, backend: str):
         raise ValueError(
             f"Physics perturbations are only supported on {PERTURBABLE_BACKENDS}, got {backend!r}"
         )
-    upd = {}
-    if physics.mass_scale != 1.0:
-        s = physics.mass_scale
-        upd.update({
-            "body_mass": sys.body_mass * s,
-            "body_inertia": sys.body_inertia * s,
-            "body_subtreemass": sys.body_subtreemass * s,
-            "link.inertia.mass": sys.link.inertia.mass * s,
-            "link.inertia.i": sys.link.inertia.i * s,
-        })
-    if physics.friction_scale != 1.0:
-        upd["geom_friction"] = sys.geom_friction.at[:, 0].multiply(physics.friction_scale)
-    if physics.actuator_scale != 1.0:
-        s = physics.actuator_scale
-        upd["actuator_gear"] = sys.actuator_gear.at[:, 0].multiply(s)
-        upd["actuator.gear"] = sys.actuator.gear * s
-    if physics.gravity_scale != 1.0:
-        upd["gravity"] = sys.gravity * physics.gravity_scale
-        upd["opt.gravity"] = sys.opt.gravity * physics.gravity_scale
-    return sys.tree_replace(upd)
+    return scale_system(sys, physics.mass_scale, physics.friction_scale,
+                        physics.actuator_scale, physics.gravity_scale)
+
+
+def scale_system(sys, mass, friction, actuator, gravity):
+    """`apply_physics` without Python branching, so the scales may be traced arrays.
+
+    This lets one jitted function evaluate (or vmap over) many physics settings: set
+    `env.sys = scale_system(base_sys, ...)` inside the traced function. A scale of 1.0
+    leaves its fields bit-identical. No backend check: use only on `PERTURBABLE_BACKENDS`.
+    """
+    return sys.tree_replace({
+        "body_mass": sys.body_mass * mass,
+        "body_inertia": sys.body_inertia * mass,
+        "body_subtreemass": sys.body_subtreemass * mass,
+        "link.inertia.mass": sys.link.inertia.mass * mass,
+        "link.inertia.i": sys.link.inertia.i * mass,
+        "geom_friction": sys.geom_friction.at[:, 0].multiply(friction),
+        "actuator_gear": sys.actuator_gear.at[:, 0].multiply(actuator),
+        "actuator.gear": sys.actuator.gear * actuator,
+        "gravity": sys.gravity * gravity,
+        "opt.gravity": sys.opt.gravity * gravity,
+    })
 
 
 def make_base_env(cfg: EnvConfig, reset_noise_scale: Optional[float] = None) -> Env:

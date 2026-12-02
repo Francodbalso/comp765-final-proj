@@ -8,7 +8,7 @@ import pytest
 from wmstab.agents import make_agent
 from wmstab.buffer import buffer_add, buffer_init, buffer_load, buffer_save
 from wmstab.config import EnvConfig, PhysicsConfig, SACConfig, TD3Config, TrainConfig, WandbConfig
-from wmstab.envs import make_base_env, make_reference_env, reset_to
+from wmstab.envs import make_base_env, make_reference_env, reset_to, scale_system
 from wmstab.evaluation import rollout_return
 from wmstab.landscape import cvar, left_tail_probability, post_update_returns
 
@@ -32,6 +32,27 @@ def test_physics_perturbation_changes_dynamics(backend, field):
     phys = PhysicsConfig(**{field: scale})
     perturbed = _final_q(make_base_env(EnvConfig(name="hopper", backend=backend, physics=phys)))
     assert np.abs(perturbed - nominal).max() > 1e-3, f"{field} had no effect on {backend}"
+
+
+def test_traced_scale_system_matches_apply_physics():
+    """scripts/physics_sweep.py swaps a traced `scale_system` into env.sys inside jit."""
+    phys = PhysicsConfig(mass_scale=1.3, friction_scale=0.6, actuator_scale=0.8, gravity_scale=1.1)
+    expected = _final_q(make_base_env(EnvConfig(name="hopper", physics=phys)))
+    env = make_base_env(EnvConfig(name="hopper"))
+    base = env.sys
+
+    def final_q(scales):
+        env.sys = scale_system(base, *scales)
+        try:
+            s = env.reset(jax.random.PRNGKey(0))
+            a = 0.5 * jnp.ones(env.action_size)
+            s = jax.lax.fori_loop(0, 40, lambda _, s: env.step(s, a), s)
+            return s.pipeline_state.q
+        finally:
+            env.sys = base
+
+    got = jax.jit(final_q)(jnp.array([1.3, 0.6, 0.8, 1.1]))
+    np.testing.assert_allclose(np.asarray(got), expected, rtol=1e-5, atol=1e-6)
 
 
 def test_perturbation_rejected_on_unsupported_backend():
