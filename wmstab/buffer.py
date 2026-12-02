@@ -72,13 +72,21 @@ def buffer_save(buf: ReplayBuffer, path) -> None:
     Entries are written in insertion order (oldest first), so a full ring buffer is
     unrolled and the saved arrays have `ptr == size` semantics.
     """
-    host = jax.device_get(buf)
-    size = int(np.max(host.size))
-    ptr = int(np.max(host.ptr))
-    cap = host.reward.shape[-1]
-    order = np.arange(size) if size < cap else (np.arange(cap) + ptr) % cap
-    arrays = {k: np.take(getattr(host, k), order, axis=-1 if k in ("reward", "mask", "done") else -2)
-              for k in _ARRAY_FIELDS}
+    size = int(np.max(jax.device_get(buf.size)))
+    ptr = int(np.max(jax.device_get(buf.ptr)))
+    cap = buf.capacity
+
+    # Transfer one field at a time and only copy when the ring buffer has wrapped, so peak
+    # host memory stays near one copy of the buffer (20 seeds x 1M steps is several GB).
+    arrays = {}
+    for k in _ARRAY_FIELDS:
+        axis = -1 if k in ("reward", "mask", "done") else -2
+        x = np.asarray(jax.device_get(getattr(buf, k)))
+        if size < cap:
+            x = x[..., :size] if axis == -1 else x[..., :size, :]   # view, no copy
+        elif ptr != 0:
+            x = np.roll(x, -ptr, axis=axis)                          # oldest entry first
+        arrays[k] = x
     np.savez(path, size=size, **arrays)
 
 

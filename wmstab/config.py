@@ -102,14 +102,13 @@ class TrainConfig:
     eval_interval: int = 10_000
     eval_episodes: int = 10
     checkpoint_steps: Tuple[int, ...] = (
-        50_000, 150_000, 250_000, 350_000, 450_000,
-        550_000, 650_000, 750_000, 850_000, 950_000,
+        450_000, 550_000, 650_000, 750_000, 850_000, 950_000,
     )
     """Steps at which to save agent state (the final step is always saved)."""
     save_buffer: bool = True
     """Save the replay buffer at the end of training (needed to fit the world model)."""
 
-    out_dir: str = "runs"
+    out_dir: str = "results"
     run_name: Optional[str] = None
     """Defaults to `{env}_{algo}_s{seed}_{timestamp}`."""
     wandb: WandbConfig = field(default_factory=WandbConfig)
