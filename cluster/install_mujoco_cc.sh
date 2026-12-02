@@ -24,6 +24,11 @@ fi
 
 export MUJOCO_PATH="$MJ_DIR"
 export MUJOCO_PLUGIN_PATH="$MJ_DIR/bin/mujoco_plugin"
+# The bindings always compile GLFW (used only by the interactive viewer, which we never
+# use on the cluster). Its Wayland/X11 backends need display dev packages Fir lacks
+# ("Failed to find wayland-scanner"), so build GLFW 3.4 with only its headless "null"
+# platform. Simulation and the MJX/Brax code paths do not touch GLFW.
+export MUJOCO_CMAKE_ARGS="-DGLFW_BUILD_WAYLAND=OFF -DGLFW_BUILD_X11=OFF"
 
 # Takes several minutes: CMake fetches and compiles pybind11/abseil (needs internet).
 pip install "mujoco==$MJ_VER"
