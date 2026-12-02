@@ -120,6 +120,25 @@ seed with `jax.tree.map(lambda x: x[i], states)`.
   - `eval/ref_return`: deterministic return from the fixed reference start state s_I,
     i.e. the paper's R(θ).
 
+## Post-update return distributions
+
+```bash
+sbatch cluster/post_update.sbatch results/<run_name>        # one run
+sbatch cluster/post_update.sbatch results --num-samples 500 # every run in the folder
+```
+`scripts/post_update_returns.py` processes every checkpoint (or `--steps ...`). For each
+seed it samples `--num-samples` single actor updates on minibatches from the replay buffer
+*as it was at that checkpoint*, then rolls each updated policy out from s_I.
+- **wandb:** one run per training run, named `<run_name>-post_update`, x-axis = checkpoint step:
+  - `post_update/{mean,std,skewness,mode,ltp,cvar0.1,pre_return,mean_minus_pre}`, per seed
+    plus seed mean/min/max;
+  - `post_update_hist/seed<i>` and `post_update_hist/all_seeds` histograms;
+  - `post_update/table` with one row per (step, seed).
+- **Cache:** raw returns go to `<run_dir>/post_update/<settings>/step_<step>.npz` (`pre`: [seeds],
+  `post`: [seeds, samples]). Reruns skip cached checkpoints unless `--overwrite`.
+- **GPU memory:** `--seed-batch` seeds are processed in parallel (default 4). Lower it if
+  the GPU runs out of memory.
+
 ## Code layout
 
 | Module | Contents |
@@ -131,8 +150,8 @@ seed with `jax.tree.map(lambda x: x[i], states)`.
 | `wmstab/evaluation.py` | Rollouts against any env-like `reset`/`step` object (sim, real, or a future world model). |
 | `wmstab/landscape.py` | Post-update return sampling and statistics (LTP, CVaR, mode), ported from the paper. |
 | `wmstab/trainer.py` | Jitted collect + update loop; `trainer.carry` holds every seed's agent, buffer, env state; `trainer.hooks` run after each chunk. |
-| `scripts/train.py`, `scripts/benchmark.py` | CLI entry points. |
-| `cluster/` | Fir setup (`setup_cc.sh`, `install_mujoco_cc.sh`) and SLURM jobs (`check_gpu.sbatch`, `train.sbatch`). |
+| `scripts/train.py`, `scripts/benchmark.py`, `scripts/post_update_returns.py` | CLI entry points. |
+| `cluster/` | Fir setup (`setup_cc.sh`, `install_mujoco_cc.sh`) and SLURM jobs (`check_gpu.sbatch`, `train.sbatch`, `post_update.sbatch`). |
 
 Extension points for the upcoming stages:
 - **Algorithm 1** needs `agent.update` (to propose an update), `landscape.post_update_returns`
