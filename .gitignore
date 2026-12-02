@@ -10,3 +10,4 @@ outs/*
 !outs/.gitkeep
 .DS_Store
 MUJOCO_LOG.TXT
+.deps/
