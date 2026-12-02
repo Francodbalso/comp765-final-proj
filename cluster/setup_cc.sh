@@ -10,8 +10,8 @@ python -m venv ".venv"
 source ".venv/bin/activate"
 pip install --upgrade pip
 
-# jax[cuda12] pulls jaxlib + CUDA 12 runtime libraries from PyPI, so no `module load cuda`
-# is needed. Versions are pinned in pyproject.toml to match the local (Mac) environment.
+# Packages come from the Alliance wheelhouse (pip there cannot use PyPI binary wheels).
+# Versions are pinned in pyproject.toml to ones the wheelhouse has (see `avail_wheels`).
 pip install -e ".[cuda,dev]"
 
 python -c "import jax, brax; print('jax', jax.__version__, '| brax', brax.__version__)"

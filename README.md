@@ -71,13 +71,13 @@ Extension points for the upcoming stages:
   `load_run` gives the sim-trained agent and buffer to start from.
 
 ## Differences from the paper's setup
-- **Brax 0.14 instead of Brax 0.0.13.** The paper's pinned stack (JAX 0.3, a Python 3.9 /
+- **Brax 0.12.4 / JAX 0.10.2 instead of Brax 0.0.13.** Versions are the newest the Alliance wheelhouse has (cluster pip cannot use PyPI binaries). The paper's pinned stack (JAX 0.3, a Python 3.9 /
   CUDA 11 jaxlib wheel) cannot be installed on Apple Silicon or with current CUDA. Modern
   Brax uses different physics, so absolute returns are not comparable to the paper's.
 - **Backend.** Default `generalized` (Brax's default for these envs). `mjx` is also
   supported. `positional`/`spring` ignore mass changes, so they are refused for perturbed
   physics.
-- **Env API.** Brax 0.14 prints a "not actively maintained" warning (it points to MJX /
+- **Env API.** Recent Brax prints a "not actively maintained" warning (it points to MJX /
   MuJoCo Playground). The pinned versions are stable, and Brax keeps the gym-style
   locomotion tasks with terminations that make failures easy to identify.
 - TD3/SAC hyperparameters follow the paper's Table 1 / jaxrl code. Adam ε defaults to
