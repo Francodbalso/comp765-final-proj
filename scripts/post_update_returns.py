@@ -35,8 +35,8 @@ import numpy as np
 import tyro
 from flax import serialization
 
-from wmstab.buffer import ReplayBuffer
-from wmstab.checkpoint import available_checkpoints, load_run
+from wmstab.buffer import ReplayBuffer, buffer_load
+from wmstab.checkpoint import available_checkpoints, latest_buffer, load_run
 from wmstab.config import WandbConfig
 from wmstab.envs import make_reference_env
 from wmstab.evaluation import rollout_return
@@ -85,18 +85,10 @@ def find_runs(path: Path) -> list[Path]:
 
 def load_final_buffer(run_dir: Path) -> tuple[ReplayBuffer, int]:
     """The saved replay buffer on device (only the fields updates need) and its save step."""
-    files = sorted(run_dir.glob("buffer_*.npz"), key=lambda p: int(p.stem.split("_")[1]))
-    if not files:
+    path = latest_buffer(run_dir)
+    if path is None:
         raise FileNotFoundError(f"No buffer_*.npz in {run_dir}")
-    path = files[-1]
-    data = np.load(path)
-    size = int(data["size"])
-    f = {k: jnp.asarray(data[k]) for k in ("obs", "action", "reward", "mask", "next_obs", "done")}
-    lead = f["reward"].shape[:-1]            # seed axis
-    empty = jnp.zeros((*lead, size, 0), jnp.float32)  # sim state is not needed here
-    buf = ReplayBuffer(**f, q=empty, qd=empty, ptr=jnp.zeros(lead, jnp.int32),
-                       size=jnp.full(lead, size, jnp.int32))
-    return buf, int(path.stem.split("_")[1])
+    return buffer_load(path, sim_state=False), int(path.stem.split("_")[1])
 
 
 def buffer_at_step(buf: ReplayBuffer, saved_step: int, step: int, capacity: int) -> ReplayBuffer:

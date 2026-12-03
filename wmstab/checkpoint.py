@@ -57,6 +57,26 @@ def available_checkpoints(run_dir) -> list[int]:
     return sorted(int(p.stem.split("_")[1]) for p in files)
 
 
+def latest_buffer(run_dir) -> Path | None:
+    """Path of the run's last saved replay buffer (`buffer_<step>.npz`), or None."""
+    buffers = sorted(Path(run_dir).glob("buffer_*.npz"), key=lambda p: int(p.stem.split("_")[1]))
+    return buffers[-1] if buffers else None
+
+
+def load_agent_states(run_dir, step: int | None, template):
+    """Agent states of every seed at checkpoint `step` (None: latest), shaped like `template`."""
+    run_dir = Path(run_dir)
+    step = step if step is not None else available_checkpoints(run_dir)[-1]
+    states = serialization.from_bytes(
+        template, (run_dir / "checkpoints" / f"agent_{step}.msgpack").read_bytes()
+    )
+    for got, want in zip(jax.tree.leaves(states), jax.tree.leaves(template)):
+        if got.shape != want.shape:
+            raise ValueError(f"checkpoint {run_dir}/agent_{step} has a leaf of shape {got.shape}, "
+                             f"expected {want.shape} (different seeds or network sizes?)")
+    return states
+
+
 def load_run(run_dir, step: int | None = None, load_buffer: bool = True):
     """Load a run. Returns (cfg, agent, agent_states[num_seeds], buffer or None).
 
@@ -65,7 +85,6 @@ def load_run(run_dir, step: int | None = None, load_buffer: bool = True):
     """
     run_dir = Path(run_dir)
     cfg = load_config(run_dir)
-    step = step if step is not None else available_checkpoints(run_dir)[-1]
 
     from wmstab.envs import make_base_env  # local import: building envs is slow-ish
 
@@ -73,13 +92,10 @@ def load_run(run_dir, step: int | None = None, load_buffer: bool = True):
     agent = make_agent(cfg.algo, cfg.agent_config, env.action_size)
     keys = jax.random.split(jax.random.PRNGKey(0), cfg.num_seeds)
     template = jax.vmap(lambda k: agent.init(k, env.observation_size))(keys)
-    states = serialization.from_bytes(
-        template, (run_dir / "checkpoints" / f"agent_{step}.msgpack").read_bytes()
-    )
+    states = load_agent_states(run_dir, step, template)
 
     buffer = None
-    if load_buffer:
-        buffers = sorted(run_dir.glob("buffer_*.npz"), key=lambda p: int(p.stem.split("_")[1]))
-        if buffers:
-            buffer = buffer_load(buffers[-1])
+    path = latest_buffer(run_dir) if load_buffer else None
+    if path is not None:
+        buffer = buffer_load(path)
     return cfg, agent, states, buffer

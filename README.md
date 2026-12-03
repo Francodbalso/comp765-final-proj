@@ -18,13 +18,13 @@ Rahn et al., *Policy Optimization in a Noisy Neighborhood* (NeurIPS 2023,
 4. Focus environments: `hopper` and `walker2d`. Their failures are terminations, so they
    are easy to identify.
 
-**Status:** training infrastructure is done and verified on CPU (Mac) and GPU (Fir).
-Algorithm 1 and the world model are not implemented yet.
+**Status:**
+- Sim training is done: TD3, 20 seeds, 1M steps, on hopper and walker2d.
+- The real systems are chosen (see "Choosing the real system").
+- Fine-tuning, Algorithm 1 and the world model are implemented and tested on CPU. They have
+  not been run on the GPU yet.
 
-**Planned next step:** check that noisy neighborhoods exist in this Brax version at all,
-before building on them. Train TD3 on hopper and walker2d, then measure post-update
-return distributions (mean, std, LTP, CVaR) at several checkpoints with
-`wmstab.landscape.post_update_returns`.
+**Next step:** run the four fine-tuning baselines (see "Fine-tuning on the real system").
 
 ## Setup
 
@@ -32,7 +32,7 @@ return distributions (mean, std, LTP, CVaR) at several checkpoints with
 ```bash
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -e ".[dev]"
-.venv/bin/python -m pytest -q          # 20 tests, ~3 min on CPU
+.venv/bin/python -m pytest -q          # 28 tests, ~5 min on CPU
 ```
 
 ### Fir (Alliance / Compute Canada, GPU)
@@ -139,27 +139,198 @@ seed it samples `--num-samples` single actor updates on minibatches from the rep
 - **GPU memory:** `--seed-batch` seeds are processed in parallel (default 4). Lower it if
   the GPU runs out of memory.
 
+## Choosing the real system
+
+The real system is the same env with heavier bodies:
+
+| env | real system | zero-shot return ratio, median [q25, q75] | worst seed | fall rate (nominal) |
+|---|---|---|---|---|
+| hopper | `--physics.mass-scale 1.2` | 0.58 [0.49, 0.71] | 0.30 | 0.80 (0.15) |
+| walker2d | `--physics.mass-scale 1.3` | 0.52 [0.30, 0.79] | 0.14 | 0.63 (0.06) |
+
+The numbers above are for the 20 final sim checkpoints (TD3, 1M steps), evaluated zero-shot.
+The "return ratio" is each seed's mean return over 10 noisy-reset episodes, divided by its
+own nominal-physics return. "Fall rate" is the share of episodes that terminate early.
+
+Why these settings:
+- **They hurt enough to fine-tune, but don't break the policy.** Both lose about half their
+  return. The sim policy is still a useful starting point, and there is room to improve.
+- **Mass degrades gradually in both envs.** For hopper the median ratio goes 0.91, 0.77,
+  0.58, 0.44 for mass 1.1, 1.15, 1.2, 1.25. For walker2d it goes 0.86, 0.70, 0.52, 0.29 for
+  1.2, 1.25, 1.3, 1.4. The results therefore don't depend on the exact value. The other
+  factors have cliffs. Hopper actuator strength goes 0.97, 0.62, 0.31 at 0.95, 0.9, 0.85.
+  Walker2d friction goes 0.78 at 0.7 but 0.14 at 0.6.
+- **Hopper at 1.2 has a narrow spread across seeds.** That makes per-seed comparisons
+  between baselines less noisy.
+- **The magnitudes differ per env so that both start equally degraded.** Hopper is much more
+  brittle than walker2d. A shared 1.25 would give hopper 0.44 and walker2d 0.70.
+- **Physically, it is a heavier robot**, for example one carrying a payload.
+
+Other findings:
+- Mass and actuator strength act mostly through their ratio. Scaling both by the same
+  factor stays near nominal in both envs, so only one of them is worth perturbing.
+- Stronger actuators are harmless for walker2d but hurt hopper. Increasing friction hurts
+  both envs.
+- A candidate second real system, if needed: friction 0.75 for hopper (ratio 0.63) or 0.7
+  for walker2d (0.78). Friction acts through contact, so the mechanism differs from mass.
+
+To reproduce, run `python scripts/physics_sweep.py results/<run> --pair mass actuator`. It
+needs no GPU and takes about 16 min per env on a Mac. It evaluates a checkpoint zero-shot on
+these physics settings:
+- nominal;
+- mass, friction, actuator strength and gravity, each varied alone from 0.5× to 2×;
+- an optional 2-D grid over a pair of factors.
+
+It writes per-seed and summary CSVs to `<run>/physics_sweep/`. The physics scales are traced
+inputs (`envs.scale_system`), so one compiled function covers every setting. Every setting
+reuses the same reset keys.
+
+## Fine-tuning on the real system
+
+`scripts/finetune.py <sim_run>` fine-tunes every seed of a sim run on the real system. Each
+seed starts from that seed's checkpoint (networks and optimizer states). The run inherits
+these from the source run:
+- env (name, backend, episode length, reset noise);
+- algorithm and network sizes;
+- batch size and seeds.
+
+The fine-tuning setup:
+- **Budget:** 100k real steps per seed (`--total-steps`).
+- **Empty buffer:** the replay buffer starts empty and holds only real transitions. Its
+  capacity equals the budget, so nothing is ever dropped.
+- **Warmup:** the first 5k steps (`--start-training`) are collected with the agent's
+  exploration policy (policy + N(0, 0.1) noise, as in training), without updates. The
+  first updates then see 5k real transitions instead of a few minibatches. Uniform-random
+  warmup actions would waste real steps and ignore the good policy.
+- **Then** standard TD3 updates, one per real step, as in training.
+- **Logging:** eval every 2k steps (`eval/return`, `eval/ref_return`, on the real system).
+  Checkpoints at 25k, 50k, 75k and the final step, so `post_update.sbatch` also works on
+  fine-tuned runs.
+
+### The four baselines
+
+Run these commands from the repo root. Results go to `results/<sim_run>_ft-<method>_<time>/`.
+wandb groups them as `<env>_finetune`, with the method in the tags.
+
+```bash
+SRC=results/hopper_td3_s0; REAL="--physics.mass-scale 1.2"    # walker2d: results/walker2d_td3_s0, 1.3
+ALG1="--rejection.enabled"
+
+# 1. Direct fine-tuning
+sbatch cluster/finetune.sbatch $SRC $REAL
+
+# 2. Algorithm 1, world model pretrained on the sim buffer and fine-tuned online on real data
+sbatch cluster/train_world_model.sbatch $SRC                      # writes $SRC/world_model
+sbatch cluster/finetune.sbatch $SRC $REAL $ALG1 --rejection.rollouts wm --rejection.wm-finetune-steps 1000
+#    comparison (b), frozen sim world model: omit --rejection.wm-finetune-steps
+
+# 3. Algorithm 1, oracle rollouts in the real system
+sbatch cluster/finetune.sbatch $SRC $REAL $ALG1 --rejection.rollouts real
+
+# 4. Algorithm 1, frozen world model pretrained on a full real-system TD3 run
+sbatch cluster/train.sbatch --algo td3 --env.name hopper --num-seeds 20 --seed 0 \
+    --env.physics.mass-scale 1.2 --run-name hopper_td3_real_s0
+sbatch cluster/train_world_model.sbatch results/hopper_td3_real_s0
+sbatch cluster/finetune.sbatch $SRC $REAL $ALG1 --rejection.rollouts wm \
+    --rejection.world-model results/hopper_td3_real_s0/world_model
+```
+
+Two flags choose how neighbors are sampled for baselines 2–4:
+- `--rejection.perturbation {real_buffer,sim_buffer,gaussian}` (default `real_buffer`);
+- `--rejection.interval K` (default 1000).
+
+`--rejection.rollouts sim` is also available: rollouts in the nominal simulator, with no
+world model. It separates world-model error from the sim-to-real gap.
+
+### Algorithm 1 (`wmstab/rejection.py`)
+
+Rahn et al.'s Algorithm 1 ("post-update-CVaR rejection"), with a check interval:
+- **Anchor:** the last accepted agent.
+- **Check:** every K updates, for each seed, estimate the post-update return distribution
+  at the anchor and at the current agent.
+- **Accept** the K updates if CVaR_α(current) ≥ (1 − δ)·CVaR_α(anchor). The current agent
+  then becomes the anchor.
+- **Reject** otherwise: the agent's networks and optimizer states revert to the anchor.
+
+With K = 1 this is exactly the paper's algorithm.
+
+| option | default | paper |
+|---|---|---|
+| `interval` (K) | 1000 | 1 (see cost below) |
+| `num_samples` (N) | 1000 | 1000 |
+| `cvar_alpha` (α) | 0.1 | 0.1 |
+| `tolerance` (δ) | 0 | δ in Alg. 1; 0 in their code |
+| `perturbation` | `real_buffer` | own buffer, one actor-only step on a 256-sample minibatch |
+| `perturbation_std` | 3e-4 | 3e-4, added to every actor parameter (Sec. 4.1, App. A.3) |
+| `rollouts` / `horizon` | `real` / 1000 steps from s_I | true env, 1000 steps from s_I |
+| `revert_critic` | true | reverts all networks |
+
+**Neighbor sampling.** Each neighbor is sampled one of three ways:
+- `real_buffer`: one actor-only update on a minibatch from this run's (scarce) real buffer.
+- `sim_buffer`: the same update, on a minibatch from the sim run's 1M-transition buffer.
+  This gives more diverse updates, but on sim states.
+- `gaussian`: θ + N(0, σ²I) applied to the actor. It probes the same neighborhood, but in
+  directions that updates might never take.
+
+**Cost.** Each check rolls out 2N + 1 policies per seed (anchor neighbors, current
+neighbors, and the unperturbed current agent) for `horizon` steps, plus 2N actor updates.
+That is about twice one checkpoint of `post_update.sbatch`. With the defaults, a run does
+(100k − 5k)/1000 = 95 checks. K = 1 would cost 2N·horizon = 2M rollout steps per real
+step, which is why K exists. The oracle's (baseline 3) rollouts do not count toward the
+real-step budget. Lower `--rejection.seed-batch` (default 2) if the GPU runs out of memory.
+
+**Logged metrics**, per check, per seed plus mean/min/max:
+- `reject/accept`, `reject/accept_rate`;
+- `reject/{cvar,mean,ltp}_{anchor,current}`;
+- `reject/model_return`: the current agent's return in the rollout model;
+- `reject/real_return`: the same return in the real system, logged when the rollout model is
+  not the real system. It shows how wrong the model is where it matters.
+- `reject/wm_loss` (when the world model is fine-tuned online) and `reject/check_seconds`.
+
+### World model (`wmstab/world_model.py`)
+
+The paper gives no guidance here, so the design follows MBPO (Janner et al., 2019):
+- **Ensemble:** 5 MLPs (4×200, swish), each mapping the normalized (obs, action) to the
+  normalized (Δobs, reward).
+- **Training:** MSE loss, Adam at 1e-3, batch 256 per member. Pretraining runs 100k steps
+  with 5k transitions per seed held out.
+- **Rollouts use the ensemble mean**, so they are deterministic like the simulator. The
+  post-update distribution then reflects only policy perturbations.
+- **Terminations are not learned.** They use Brax's own rule on the predicted observation:
+  hopper z > 0.7 and |angle| < 0.2; walker2d 0.8 < z < 2 and |angle| < 1. A test checks the
+  rule against Brax's `done` on random rollouts. A prediction that diverges to NaN/inf
+  counts as a fall.
+- **Seeds:** one ensemble per seed, trained only on that seed's buffer.
+- **Online fine-tuning** (`--rejection.wm-finetune-steps`) runs that many Adam steps
+  (lr 1e-4) on the real buffer before each check. It keeps the pretraining normalization.
+
+`scripts/train_world_model.py` reports held-out one-step errors (`wm/holdout_*`). It also
+reports each seed's final policy's return from s_I in the model vs. in the env
+(`wm/policy_return_*`).
+
 ## Code layout
 
 | Module | Contents |
 |---|---|
-| `wmstab/config.py` | Dataclass configs (CLI via tyro). `PhysicsConfig` defines sim vs. real. |
-| `wmstab/envs.py` | Brax env builders, physics perturbations, `reset_to(q, qd)` for restarting from buffer states. |
+| `wmstab/config.py` | Dataclass configs (CLI via tyro). `PhysicsConfig` defines sim vs. real; `RejectionConfig` (Algorithm 1), `WorldModelConfig`. |
+| `wmstab/envs.py` | Brax env builders, physics perturbations (`apply_physics`, traceable `scale_system`), `reset_to(q, qd)` for restarting from buffer states. |
 | `wmstab/agents/` | TD3 and SAC as pure functions over a state pytree (`init`, `explore_action`, `policy`, `update`, `actor_step`). |
 | `wmstab/buffer.py` | On-device functional replay buffer + save/load. |
 | `wmstab/evaluation.py` | Rollouts against any env-like `reset`/`step` object (sim, real, or a future world model). |
 | `wmstab/landscape.py` | Post-update return sampling and statistics (LTP, CVaR, mode), ported from the paper. |
-| `wmstab/trainer.py` | Jitted collect + update loop; `trainer.carry` holds every seed's agent, buffer, env state; `trainer.hooks` run after each chunk. |
-| `scripts/train.py`, `scripts/benchmark.py`, `scripts/post_update_returns.py` | CLI entry points. |
-| `cluster/` | Fir setup (`setup_cc.sh`, `install_mujoco_cc.sh`) and SLURM jobs (`check_gpu.sbatch`, `train.sbatch`, `post_update.sbatch`). |
+| `wmstab/trainer.py` | Jitted collect + update loop; `trainer.carry` holds every seed's agent, buffer, env state; `trainer.hooks` run after each chunk. Optional init from a checkpoint (`init_from`), policy warmup, Algorithm 1 checks. |
+| `wmstab/rejection.py` | Algorithm 1 (post-update-CVaR rejection) every K updates, with real / sim / world-model rollouts and buffer / sim-buffer / Gaussian neighbors. |
+| `wmstab/world_model.py` | Ensemble dynamics model, known termination rules, training, save/load, and `WorldModelEnv` (env-like, plugs into `evaluation`). |
+| `scripts/train.py`, `scripts/finetune.py`, `scripts/train_world_model.py` | Training in sim, fine-tuning on the real system, world-model pretraining. |
+| `scripts/post_update_returns.py`, `scripts/physics_sweep.py`, `scripts/benchmark.py` | Analysis: post-update distributions, zero-shot physics sweep, throughput. |
+| `cluster/` | Fir setup (`setup_cc.sh`, `install_mujoco_cc.sh`) and SLURM jobs (`check_gpu`, `train`, `post_update`, `train_world_model`, `finetune`). |
 
-Extension points for the upcoming stages:
-- **Algorithm 1** needs `agent.update` (to propose an update), `landscape.post_update_returns`
-  (to score current vs. proposed params) and `evaluation.returns_for_params`.
-- **World model:** anything with `reset(key)` / `step(state, action)` returning objects with
-  `.obs`, `.reward`, `.done` plugs into `evaluation` and `landscape` unchanged.
-- **Sim → real:** build the real system with `EnvConfig(physics=PhysicsConfig(...))`.
-  `load_run` gives the sim-trained agent and buffer to start from.
+Notes for extending:
+- **Any dynamics model** with `step(state, action)` returning objects with `.obs`,
+  `.reward` and `.done` plugs into `evaluation` and `landscape` unchanged.
+  `WorldModelEnv` is one such model.
+- **Algorithm 1 during sim training** (comparison (a)): `scripts/train.py --rejection.enabled
+  --rejection.rollouts real` already works. In sim, "real" means the training env.
 - **WM fidelity checks:** `envs.reset_to(env, template, q, qd)` restarts the true simulator
   from any buffer state. This is exact up to float32 round-off, and long rollouts can
   amplify that difference.
@@ -182,3 +353,17 @@ Extension points for the upcoming stages:
 - **Post-update perturbation.** `agent.actor_step` applies one actor-only gradient step
   (with the actor's Adam state) on a fresh minibatch, matching the paper's code. Post-update
   returns are rolled out from the zero-noise reference state (`envs.make_reference_env`).
+- **Algorithm 1 vs. the paper's code:**
+  - *Check interval K.* The paper checks every update.
+  - *Replay data is never reverted.* On rejection the paper's code also rolls back the
+    replay buffer. Here real transitions are the expensive resource, and they come from
+    the deployed (exploration) policy either way.
+  - *Both distributions are re-estimated at every check*, as in the paper's pseudocode. The
+    paper's code computes the reference CVaR only once. Re-estimating is required here,
+    because the world model and the buffer change between checks.
+  - *Paired samples.* The anchor's and the current agent's neighbors use the same
+    minibatches or noise, so their CVaRs differ only because the agents differ. Test:
+    comparing an agent with itself gives exactly equal CVaRs.
+  - *Partial revert.* `--rejection.no-revert-critic` reverts only the actor, so the
+    critic keeps learning from new real data. This is an option; the default matches the
+    paper.

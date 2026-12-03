@@ -24,7 +24,7 @@ from flax import struct
 
 from wmstab.agents import make_agent
 from wmstab.buffer import ReplayBuffer, buffer_add, buffer_init, buffer_sample, buffer_save
-from wmstab.checkpoint import save_agent, save_config
+from wmstab.checkpoint import load_agent_states, load_config, save_agent, save_config
 from wmstab.config import TrainConfig
 from wmstab.envs import make_base_env, make_reference_env, make_train_env
 from wmstab.evaluation import evaluate_policy, rollout_return
@@ -66,6 +66,10 @@ class Trainer:
         self.step = 0          # environment steps taken per seed
         self.carry = self._init_carry()
         self._build_fns()
+        self.rejection = None
+        if cfg.rejection.enabled:
+            from wmstab.rejection import PostUpdateRejection
+            self.rejection = PostUpdateRejection(self)
 
     # ------------------------------------------------------------------ setup
     def _init_carry(self) -> TrainCarry:
@@ -76,6 +80,8 @@ class Trainer:
         k_agent, k_env, k_carry = split[:, 0], split[:, 1], split[:, 2]
 
         agent_state = jax.vmap(lambda k: self.agent.init(k, self.obs_dim))(k_agent)
+        if cfg.init_from:
+            agent_state = self._load_init_agent(agent_state)
         env_state = jax.jit(jax.vmap(self.env.reset))(k_env)
         nq = env_state.pipeline_state.q.shape[-1] if cfg.store_sim_state else 0
         nqd = env_state.pipeline_state.qd.shape[-1] if cfg.store_sim_state else 0
@@ -86,6 +92,20 @@ class Trainer:
         # Targets start as the same arrays as the online nets; give every leaf its own
         # buffer so the carry can be donated to the jitted chunk functions.
         return jax.tree.map(lambda x: jnp.array(x, copy=True), carry)
+
+    def _load_init_agent(self, template):
+        """Every seed's agent (networks + optimizer states) from `cfg.init_from`."""
+        cfg = self.cfg
+        src = load_config(cfg.init_from)
+        mismatch = [n for n, a, b in [
+            ("algo", src.algo, cfg.algo), ("num_seeds", src.num_seeds, cfg.num_seeds),
+            ("env.name", src.env.name, cfg.env.name),
+            ("hidden_dims", src.agent_config.hidden_dims, cfg.agent_config.hidden_dims)] if a != b]
+        if mismatch:
+            raise ValueError(f"init_from run {cfg.init_from} differs in {mismatch}")
+        print(f"[wmstab] initializing agents from {cfg.init_from} "
+              f"(step {cfg.init_step or 'latest'})", flush=True)
+        return load_agent_states(cfg.init_from, cfg.init_step, template)
 
     def _build_fns(self):
         cfg, env, agent = self.cfg, self.env, self.agent
@@ -122,9 +142,11 @@ class Trainer:
         v_update = jax.vmap(update, in_axes=(0, None))
         n = cfg.log_interval
 
+        random_warmup = cfg.warmup_actions == "random"
+
         def collect_chunk(carry):
             def body(c, _):
-                return v_env_step(c, True)
+                return v_env_step(c, random_warmup)
             return jax.lax.scan(body, carry, None, length=n)
 
         def train_chunk(carry, first_update):
@@ -170,6 +192,9 @@ class Trainer:
             metrics["sps"] = np.array(cfg.log_interval * cfg.num_seeds / (time.time() - t0))
             self.logger.log_seeds(metrics, self.step, prefix="train/")
 
+            # Algorithm 1 before eval/checkpoint, so both see the accepted (or reverted) agent.
+            if self.rejection is not None and self.rejection.due(self.step):
+                self.rejection.check(self, self.step)
             if self.step % cfg.eval_interval == 0 or self.step == cfg.total_steps:
                 self.evaluate()
             if self.step in cfg.checkpoint_steps or self.step == cfg.total_steps:

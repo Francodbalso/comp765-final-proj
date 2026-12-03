@@ -79,6 +79,81 @@ class WandbConfig:
 
 
 @dataclass(frozen=True)
+class WorldModelConfig:
+    """Ensemble dynamics model, following MBPO (Janner et al., 2019) where the paper is silent.
+
+    Each member is an MLP predicting the normalized (next_obs - obs, reward) from the
+    normalized (obs, action), trained with MSE. Rollouts use the ensemble mean, so they are
+    deterministic like the simulator. Terminations use the env's known rule on the
+    predicted observation (`world_model.TERMINATION`), as MBPO does.
+    """
+
+    ensemble_size: int = 5
+    hidden_dims: Tuple[int, ...] = (200, 200, 200, 200)
+    lr: float = 1e-3
+    batch_size: int = 256
+    """Minibatch size per ensemble member (each member draws its own minibatches)."""
+    train_steps: int = 100_000
+    """Gradient steps when pretraining on a full replay buffer."""
+    holdout: int = 5_000
+    """Transitions per seed held out to measure generalization during pretraining."""
+
+
+@dataclass(frozen=True)
+class RejectionConfig:
+    """Algorithm 1 of Rahn et al. (2023), "post-update-CVaR rejection", every `interval` updates.
+
+    The last accepted agent is the *anchor*. Every `interval` updates the alpha-CVaR of the
+    post-update return distribution at the current agent is compared with that at the
+    anchor. The updates are kept if CVaR_current >= (1 - tolerance) * CVaR_anchor (the
+    current agent becomes the anchor); otherwise the agent reverts to the anchor. With
+    `interval=1` this is exactly the paper's algorithm. Defaults follow the paper wherever it
+    gives a value.
+    """
+
+    enabled: bool = False
+    interval: int = 1_000
+    """K: updates between checks. The paper checks every update (K=1), which costs
+    2 x num_samples x horizon rollout steps per update; K must be a multiple of log_interval."""
+    num_samples: int = 1_000
+    """N: post-update samples per distribution (paper: 1000)."""
+    cvar_alpha: float = 0.1
+    """CVaR level (paper: 0.1)."""
+    tolerance: float = 0.0
+    """delta in the acceptance test (paper's code: 0)."""
+    perturbation: Literal["real_buffer", "sim_buffer", "gaussian"] = "real_buffer"
+    """How neighbors are sampled. `real_buffer`: one actor-only update on a minibatch from
+    this run's own replay buffer (the paper). `sim_buffer`: the same, with minibatches from
+    the buffer of the run the agent was initialized from. `gaussian`: actor params plus
+    isotropic Gaussian noise (paper Sec. 4.1 / App. A.3)."""
+    perturbation_std: float = 3e-4
+    """Std of the Gaussian parameter noise (paper: 3e-4, added to every actor parameter)."""
+    perturbation_batch_size: Optional[int] = None
+    """Minibatch size of the sampled updates. None uses the training batch size (paper: 256)."""
+    rollouts: Literal["real", "sim", "wm"] = "real"
+    """Where post-update returns are measured, always from the reference start state s_I.
+    `real`: the training env (an oracle when fine-tuning). `sim`: the nominal-physics
+    simulator. `wm`: a learned world model."""
+    horizon: Optional[int] = None
+    """Rollout length. None uses the episode length (paper: 1000)."""
+    revert_critic: bool = True
+    """On rejection also revert critic (+ targets, optimizer, temperature) along with the actor.
+    The paper reverts all networks. Replay data is never discarded (unlike the paper's code),
+    because real transitions are the expensive resource here."""
+    sim_buffer: Optional[str] = None
+    """Buffer file for `perturbation=sim_buffer`. None: latest buffer_*.npz in `init_from`."""
+    world_model: Optional[str] = None
+    """World-model directory for `rollouts=wm`. None: `<init_from>/world_model`."""
+    wm_finetune_steps: int = 0
+    """World-model gradient steps on this run's replay buffer before each check (0 = frozen)."""
+    wm_finetune_lr: float = 1e-4
+    seed_batch: int = 2
+    """Seeds whose 2N+1 rollouts run in parallel during a check. Lower it on GPU OOM."""
+    rollout_chunk: Optional[int] = None
+    """Policies rolled out in parallel per seed. None: all 2N+1 at once."""
+
+
+@dataclass(frozen=True)
 class TrainConfig:
     env: EnvConfig = field(default_factory=EnvConfig)
     algo: Literal["td3", "sac"] = "td3"
@@ -108,6 +183,16 @@ class TrainConfig:
     save_buffer: bool = True
     """Save the replay buffer at the end of training (needed to fit the world model)."""
 
+    init_from: Optional[str] = None
+    """Run directory whose checkpoint initializes every seed's agent (fine-tuning). Must have
+    the same algo, network sizes and number of seeds."""
+    init_step: Optional[int] = None
+    """Checkpoint step of `init_from` to load. None: the latest."""
+    warmup_actions: Literal["random", "policy"] = "random"
+    """Actions during the first `start_training` steps (no updates): uniform random, or the
+    agent's exploration policy (fine-tuning from a trained agent)."""
+    rejection: RejectionConfig = field(default_factory=RejectionConfig)
+
     out_dir: str = "results"
     run_name: Optional[str] = None
     """Defaults to `{env}_{algo}_s{seed}_{timestamp}`."""
@@ -129,3 +214,15 @@ class TrainConfig:
             raise ValueError("buffer_capacity must be >= batch_size")
         if self.start_training < self.batch_size:
             raise ValueError("start_training must be >= batch_size so the first update has data")
+        rej = self.rejection
+        if rej.enabled:
+            if rej.interval % li:
+                raise ValueError(f"rejection.interval ({rej.interval}) must be a multiple of "
+                                 f"log_interval ({li}); lower log_interval for small intervals")
+            needs_source = (rej.perturbation == "sim_buffer" and rej.sim_buffer is None) or (
+                rej.rollouts == "wm" and rej.world_model is None)
+            if needs_source and self.init_from is None:
+                raise ValueError("rejection needs a sim buffer / world model path: set it "
+                                 "explicitly or set init_from to the source run")
+            if rej.wm_finetune_steps and rej.rollouts != "wm":
+                raise ValueError("rejection.wm_finetune_steps needs rejection.rollouts='wm'")

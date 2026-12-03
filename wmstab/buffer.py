@@ -90,8 +90,13 @@ def buffer_save(buf: ReplayBuffer, path) -> None:
     np.savez(path, size=size, **arrays)
 
 
-def buffer_load(path, capacity: int | None = None) -> ReplayBuffer:
-    """Load a buffer saved by `buffer_save` (seed axis preserved if present)."""
+def buffer_load(path, capacity: int | None = None, sim_state: bool = True) -> ReplayBuffer:
+    """Load a buffer saved by `buffer_save` (seed axis preserved if present).
+
+    `sim_state=False` skips the stored simulator (q, qd), leaving them zero-width. Sampling
+    minibatches and fitting world models do not need them, and they are a large share of a
+    20-seed buffer.
+    """
     data = np.load(path)
     size = int(data["size"])
     capacity = capacity or size
@@ -99,11 +104,17 @@ def buffer_load(path, capacity: int | None = None) -> ReplayBuffer:
         raise ValueError(f"capacity {capacity} < stored size {size}")
 
     def pad(x, time_axis):
+        if capacity == size:
+            return jnp.asarray(x)
         width = [(0, 0)] * x.ndim
         width[time_axis] = (0, capacity - size)
         return jnp.asarray(np.pad(x, width))
 
-    fields = {k: pad(data[k], -1 if k in ("reward", "mask", "done") else -2) for k in _ARRAY_FIELDS}
+    keys = _ARRAY_FIELDS if sim_state else tuple(k for k in _ARRAY_FIELDS if k not in ("q", "qd"))
+    fields = {k: pad(data[k], -1 if k in ("reward", "mask", "done") else -2) for k in keys}
+    if not sim_state:
+        empty = jnp.zeros((*data["reward"].shape[:-1], capacity, 0), jnp.float32)
+        fields.update(q=empty, qd=empty)
     lead = data["reward"].shape[:-1]  # seed axis, if any
     ptr = jnp.full(lead, size % capacity, jnp.int32)
     return ReplayBuffer(**fields, ptr=ptr, size=jnp.full(lead, size, jnp.int32))
