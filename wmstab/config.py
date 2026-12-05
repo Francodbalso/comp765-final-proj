@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import math
 from dataclasses import dataclass, field
 from typing import Literal, Optional, Tuple
 
@@ -114,7 +115,8 @@ class RejectionConfig:
     enabled: bool = False
     interval: int = 1_000
     """K: updates between checks. The paper checks every update (K=1), which costs
-    2 x num_samples x horizon rollout steps per update; K must be a multiple of log_interval."""
+    2 x num_samples x horizon rollout steps per update. Any K >= 1 works: training then runs
+    in jitted chunks of gcd(K, log_interval) steps, and logging stays every log_interval."""
     num_samples: int = 1_000
     """N: post-update samples per distribution (paper: 1000)."""
     cvar_alpha: float = 0.1
@@ -202,6 +204,14 @@ class TrainConfig:
     def agent_config(self):
         return self.td3 if self.algo == "td3" else self.sac
 
+    @property
+    def chunk_length(self) -> int:
+        """Env steps per jitted training chunk: Python (logging, Algorithm 1 checks, evals)
+        only runs between chunks, so it divides log_interval and the rejection interval."""
+        if self.rejection.enabled:
+            return math.gcd(self.log_interval, self.rejection.interval)
+        return self.log_interval
+
     def validate(self) -> None:
         li = self.log_interval
         for name in ("start_training", "eval_interval", "total_steps"):
@@ -216,9 +226,8 @@ class TrainConfig:
             raise ValueError("start_training must be >= batch_size so the first update has data")
         rej = self.rejection
         if rej.enabled:
-            if rej.interval % li:
-                raise ValueError(f"rejection.interval ({rej.interval}) must be a multiple of "
-                                 f"log_interval ({li}); lower log_interval for small intervals")
+            if rej.interval < 1:
+                raise ValueError("rejection.interval must be >= 1")
             needs_source = (rej.perturbation == "sim_buffer" and rej.sim_buffer is None) or (
                 rej.rollouts == "wm" and rej.world_model is None)
             if needs_source and self.init_from is None:

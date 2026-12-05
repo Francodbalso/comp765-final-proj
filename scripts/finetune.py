@@ -47,6 +47,7 @@ class FinetuneArgs:
     start_training: int = 5_000
     """Warmup: real steps collected with the exploration policy before the first update."""
     log_interval: int = 1_000
+    """Steps between train/* logs. Independent of rejection.interval (see TrainConfig.chunk_length)."""
     eval_interval: int = 2_000
     eval_episodes: int = 10
     checkpoint_steps: Tuple[int, ...] = (25_000, 50_000, 75_000)

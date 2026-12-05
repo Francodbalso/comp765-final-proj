@@ -5,9 +5,12 @@ Design for extension:
     states, RNG keys), each field with a leading seed axis. Later phases (e.g. a
     post-update-CVaR rejection phase, world-model fitting, fine-tuning on the "real"
     system) can take `trainer.carry` and operate on it directly.
-  * Collection + updates are fused into one jitted `lax.scan` over `log_interval`
-    steps. Python only runs between chunks (logging, evaluation, checkpoints, hooks).
-  * `Trainer.hooks` are called after every chunk as `hook(trainer, metrics)`.
+  * Collection + updates are fused into one jitted `lax.scan` over `cfg.chunk_length`
+    steps. Python only runs between chunks (logging, Algorithm 1 checks, evaluation,
+    checkpoints, hooks). The chunk is `log_interval` steps, or gcd(log_interval,
+    rejection.interval) with Algorithm 1, so checks can happen every K updates while
+    `train/*` is still logged every `log_interval` steps (aggregated over the chunks).
+  * `Trainer.hooks` are called every `log_interval` steps as `hook(trainer, metrics)`.
 """
 
 from __future__ import annotations
@@ -64,6 +67,9 @@ class Trainer:
         self.agent = make_agent(cfg.algo, cfg.agent_config, self.act_dim)
 
         self.step = 0          # environment steps taken per seed
+        self.chunk = cfg.chunk_length
+        self._window = []      # per-chunk (env_info, upd_info) since the last train/* log
+        self._window_time = 0.0
         self.carry = self._init_carry()
         self._build_fns()
         self.rejection = None
@@ -140,7 +146,7 @@ class Trainer:
         v_env_step = jax.vmap(env_step, in_axes=(0, None))
         # `update_step` stays un-batched so TD3's delayed-update `lax.cond` is a real branch.
         v_update = jax.vmap(update, in_axes=(0, None))
-        n = cfg.log_interval
+        n = self.chunk
 
         random_warmup = cfg.warmup_actions == "random"
 
@@ -176,10 +182,10 @@ class Trainer:
 
     # ------------------------------------------------------------------ running
     def train_steps(self, num_steps: int) -> None:
-        """Advance every seed by `num_steps` environment steps (multiple of log_interval)."""
-        cfg = self.cfg
-        assert num_steps % cfg.log_interval == 0
-        for _ in range(num_steps // cfg.log_interval):
+        """Advance every seed by `num_steps` environment steps (multiple of the chunk length)."""
+        cfg, n = self.cfg, self.chunk
+        assert num_steps % n == 0, f"num_steps must be a multiple of the chunk length ({n})"
+        for _ in range(num_steps // n):
             t0 = time.time()
             if self.step < cfg.start_training:
                 self.carry, env_info = self._collect_chunk(self.carry)
@@ -187,11 +193,14 @@ class Trainer:
             else:
                 first_update = self.step - cfg.start_training + 1
                 self.carry, (env_info, upd_info) = self._train_chunk(self.carry, jnp.int32(first_update))
-            self.step += cfg.log_interval
-            metrics = self._chunk_metrics(env_info, upd_info)
-            metrics["sps"] = np.array(cfg.log_interval * cfg.num_seeds / (time.time() - t0))
-            self.logger.log_seeds(metrics, self.step, prefix="train/")
+            self.step += n
+            self._window.append(jax.device_get((env_info, upd_info)))
+            self._window_time += time.time() - t0   # training time only (no checks/evals)
 
+            metrics = None
+            if self.step % cfg.log_interval == 0:
+                metrics = self._window_metrics()
+                self.logger.log_seeds(metrics, self.step, prefix="train/")
             # Algorithm 1 before eval/checkpoint, so both see the accepted (or reverted) agent.
             if self.rejection is not None and self.rejection.due(self.step):
                 self.rejection.check(self, self.step)
@@ -199,8 +208,21 @@ class Trainer:
                 self.evaluate()
             if self.step in cfg.checkpoint_steps or self.step == cfg.total_steps:
                 save_agent(self.carry.agent, self.run_dir, self.step)
-            for hook in self.hooks:
-                hook(self, metrics)
+            if metrics is not None:
+                for hook in self.hooks:
+                    hook(self, metrics)
+
+    def _window_metrics(self) -> dict:
+        """train/* metrics over the chunks since the last log (one `log_interval` window)."""
+        envs, upds = zip(*self._window)
+        cat = lambda *xs: np.concatenate(xs, axis=0)   # time axis
+        env_info = jax.tree.map(cat, *envs)
+        upd_info = jax.tree.map(cat, *upds) if upds[0] else {}
+        metrics = self._chunk_metrics(env_info, upd_info)
+        steps = len(self._window) * self.chunk
+        metrics["sps"] = np.array(steps * self.cfg.num_seeds / self._window_time)
+        self._window, self._window_time = [], 0.0
+        return metrics
 
     def _chunk_metrics(self, env_info, upd_info) -> dict:
         env_info = jax.device_get(env_info)

@@ -32,7 +32,7 @@ Rahn et al., *Policy Optimization in a Noisy Neighborhood* (NeurIPS 2023,
 ```bash
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -e ".[dev]"
-.venv/bin/python -m pytest -q          # 28 tests, ~5 min on CPU
+.venv/bin/python -m pytest -q          # 29 tests, ~5 min on CPU
 ```
 
 ### Fir (Alliance / Compute Canada, GPU)
@@ -276,7 +276,11 @@ With K = 1 this is exactly the paper's algorithm.
 neighbors, and the unperturbed current agent) for `horizon` steps, plus 2N actor updates.
 That is about twice one checkpoint of `post_update.sbatch`. With the defaults, a run does
 (100k − 5k)/1000 = 95 checks. K = 1 would cost 2N·horizon = 2M rollout steps per real
-step, which is why K exists. The oracle's (baseline 3) rollouts do not count toward the
+step, which is why K exists. Run time is roughly direct fine-tuning time plus
+(95,000 / K) × `reject/check_seconds`. Any K ≥ 1 is allowed, and it does not need to divide
+`log_interval`: training runs in jitted chunks of gcd(K, `log_interval`) steps, Python runs
+the check between chunks, and `train/*` is still aggregated and logged every
+`log_interval` steps. The oracle's (baseline 3) rollouts do not count toward the
 real-step budget. Lower `--rejection.seed-batch` (default 2) if the GPU runs out of memory.
 
 **Logged metrics**, per check, per seed plus mean/min/max:
@@ -318,7 +322,7 @@ reports each seed's final policy's return from s_I in the model vs. in the env
 | `wmstab/buffer.py` | On-device functional replay buffer + save/load. |
 | `wmstab/evaluation.py` | Rollouts against any env-like `reset`/`step` object (sim, real, or a future world model). |
 | `wmstab/landscape.py` | Post-update return sampling and statistics (LTP, CVaR, mode), ported from the paper. |
-| `wmstab/trainer.py` | Jitted collect + update loop; `trainer.carry` holds every seed's agent, buffer, env state; `trainer.hooks` run after each chunk. Optional init from a checkpoint (`init_from`), policy warmup, Algorithm 1 checks. |
+| `wmstab/trainer.py` | Jitted collect + update loop; `trainer.carry` holds every seed's agent, buffer, env state; `trainer.hooks` run every `log_interval` steps. The jitted chunk length is `cfg.chunk_length` (gcd of `log_interval` and K with Algorithm 1). Optional init from a checkpoint (`init_from`), policy warmup, Algorithm 1 checks. |
 | `wmstab/rejection.py` | Algorithm 1 (post-update-CVaR rejection) every K updates, with real / sim / world-model rollouts and buffer / sim-buffer / Gaussian neighbors. |
 | `wmstab/world_model.py` | Ensemble dynamics model, known termination rules, training, save/load, and `WorldModelEnv` (env-like, plugs into `evaluation`). |
 | `scripts/train.py`, `scripts/finetune.py`, `scripts/train_world_model.py` | Training in sim, fine-tuning on the real system, world-model pretraining. |

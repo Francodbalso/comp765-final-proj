@@ -173,3 +173,29 @@ def test_finetune_with_world_model_and_sim_buffer(source_run, tmp_path):
     after = jax.tree.leaves(jax.device_get(tr.rejection.wm.params))
     assert any(not np.array_equal(a, b) for a, b in zip(before, after))  # fine-tuned online
     assert load_run(Path(cfg.out_dir) / cfg.run_name)[0] == cfg       # config round-trips
+
+
+def test_check_interval_independent_of_log_interval(source_run, tmp_path):
+    """K need not divide log_interval: checks every K updates, train/* still logged every
+    log_interval steps, and the smaller jitted chunks do not change training itself."""
+    runs = {}
+    for name, rej in [("plain", {}),
+                      ("k30", dict(enabled=True, interval=30, num_samples=2, horizon=10))]:
+        tr = Trainer(_finetune_cfg(source_run, tmp_path / name, **rej))
+        logged, checks = [], []
+        tr.hooks.append(lambda t, m: logged.append((t.step, m)))
+        if tr.rejection is not None:   # record when checks happen, without changing the agent
+            tr.rejection.check = lambda t, step: checks.append(step)
+        tr.run()
+        runs[name] = (tr, logged, checks)
+
+    (plain, plain_log, _), (k30, k30_log, checks) = runs["plain"], runs["k30"]
+    assert plain.chunk == 100 and k30.chunk == 10
+    assert checks == list(range(230, 601, 30))                 # every 30 updates after warmup
+    assert [s for s, _ in k30_log] == [s for s, _ in plain_log] == list(range(100, 601, 100))
+    for (_, a), (_, b) in zip(plain_log, k30_log):
+        assert a.keys() == b.keys()
+        for k in a.keys() - {"sps"}:
+            np.testing.assert_allclose(a[k], b[k], rtol=1e-4, atol=1e-6, equal_nan=True, err_msg=k)
+    for a, b in zip(jax.tree.leaves(plain.carry.agent), jax.tree.leaves(k30.carry.agent)):
+        np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-4, atol=1e-6)
