@@ -11,3 +11,4 @@ outs/*
 .DS_Store
 MUJOCO_LOG.TXT
 .deps/
+plots/

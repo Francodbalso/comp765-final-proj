@@ -12,19 +12,12 @@ Rahn et al., *Policy Optimization in a Noisy Neighborhood* (NeurIPS 2023,
    rejection (Algorithm 1), with the post-update rollouts done **in the world model**
    rather than on the expensive real system.
 3. Planned comparisons:
-   - (a) using vs. not using Algorithm 1 (true-sim rollouts, no world model) during sim
-     training, to "prepare" the policy for stability;
-   - (b) fine-tuning the world model on real data vs. not.
+   - (a) directly finetuning the agent without Algorithm 1.
+   - (b) finetuning the agent using algorithm 1 with rollouts from a world model pre-trained on the sim buffer and finetuned on the real buffer.
+   - (c) finetuning the agent using algorithm 1 with rollouts from the real environment (oracle).
+   - (d) finetuning the agent using algorithm 1 with rollouts from a frozen world model pre-trained on the full buffer from a real world training run.
 4. Focus environments: `hopper` and `walker2d`. Their failures are terminations, so they
    are easy to identify.
-
-**Status:**
-- Sim training is done: TD3, 20 seeds, 1M steps, on hopper and walker2d.
-- The real systems are chosen (see "Choosing the real system").
-- Fine-tuning, Algorithm 1 and the world model are implemented and tested on CPU. They have
-  not been run on the GPU yet.
-
-**Next step:** run the four fine-tuning baselines (see "Fine-tuning on the real system").
 
 ## Setup
 
@@ -47,7 +40,6 @@ sbatch cluster/train.sbatch --algo td3 --env.name hopper --num-seeds 20 --seed 0
   `sbatch`, otherwise SLURM silently drops the logs. It is tracked via `outs/.gitkeep`.
 - Run outputs: `results/<run_name>/` (gitignored).
 - wandb runs **online**: Fir compute nodes have internet access.
-- The account (`def-dprecup`) is set in the job scripts.
 
 ### Cluster environment notes (lessons learned)
 - **Pip on Fir only sees the Alliance wheelhouse.** It refuses PyPI's prebuilt
