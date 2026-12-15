@@ -1,13 +1,20 @@
 """Algorithm 1 of Rahn et al. (2023), post-update-CVaR rejection, applied every K updates.
 
-The trainer calls `PostUpdateRejection.check` after every `interval` (K) updates. For each
-seed it compares two post-update return distributions, at the last accepted agent (the
-*anchor*) and at the current agent, and keeps the K updates only if
+The trainer calls `PostUpdateRejection.after_chunk` after every jitted training chunk. Every
+`interval` (K) updates, `check` compares two post-update return distributions per seed,
+at the last accepted agent (the *anchor*) and at the current agent, and keeps the K updates
+only if
 
     CVaR_alpha(current) >= (1 - tolerance) * CVaR_alpha(anchor).
 
 Otherwise the agent reverts to the anchor. With K=1 this is the paper's algorithm, where
 the anchor is theta and the current agent is the proposed update theta'.
+
+Schedule, in environment steps (`start_training` = end of the warmup, D = `first_check_delay`):
+  * up to `start_training + D`: no checks, every update is kept.
+  * at `start_training + D`: the anchor becomes the current agent, and a `wm_init=scratch`
+    world model is fit on everything collected so far (`pretrain`).
+  * every K steps after that: `check`, which fine-tunes the world model first.
 
 Design choices (see `RejectionConfig` for the options):
   * Both distributions are re-estimated at every check, as in the paper's pseudocode. This
@@ -19,6 +26,9 @@ Design choices (see `RejectionConfig` for the options):
   * Returns are measured from the reference start state s_I, in the real env (oracle),
     the nominal sim, or a world model.
   * Replay data is never reverted: real transitions are the scarce resource.
+  * Online world-model fine-tuning optionally refits the normalizer on the whole buffer
+    first, without changing the model's predictions (`WorldModel.renormalize`), and
+    optionally biases its minibatches toward recent transitions (`wm_recent_sampling`).
 """
 
 from __future__ import annotations
@@ -32,13 +42,16 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 
-from wmstab.buffer import buffer_load
+from wmstab.buffer import buffer_load, buffer_sample, buffer_sample_recent
 from wmstab.checkpoint import latest_buffer
 from wmstab.config import PhysicsConfig
 from wmstab.envs import make_reference_env
 from wmstab.evaluation import returns_for_params, rollout_return
 from wmstab.landscape import cvar, left_tail_probability, post_update_actor_params
-from wmstab.world_model import WorldModelEnv, load_world_model, train_steps
+from wmstab.world_model import (WorldModel, WorldModelEnv, fit_normalizer, load_world_model,
+                                save_world_model, train_steps)
+
+PRETRAINED_FINETUNE_LR = 1e-4   # online fine-tuning of a loaded model (phase 1)
 
 
 def _tree_where(cond, x, y):
@@ -75,11 +88,18 @@ class PostUpdateRejection:
         # The model the post-update returns are measured in.
         self.ref_env = trainer.ref_env
         self.ref_obs = trainer.ref_env.reset(jax.random.PRNGKey(0)).obs
-        self.env = self.wm_model = self.wm = None
+        self.env = self.wm_model = self.wm = self.wm_opt = None
+        self.scratch = rc.rollouts == "wm" and rc.wm_init == "scratch"
         if rc.rollouts == "real":
             self.env = trainer.ref_env
         elif rc.rollouts == "sim":
             self.env = make_reference_env(dataclasses.replace(cfg.env, physics=PhysicsConfig()))
+        elif self.scratch:
+            # Fit in `pretrain` when the first-check delay ends.
+            self.wm_model = WorldModel(rc.wm, trainer.obs_dim, trainer.act_dim, cfg.env.name)
+            print(f"[reject] world model from scratch: fit on all data at step "
+                  f"{cfg.start_training + rc.first_check_delay} ({rc.wm.train_steps} steps)",
+                  flush=True)
         else:
             path = Path(rc.world_model or Path(cfg.init_from) / "world_model")
             self.wm_model, self.wm, info = load_world_model(path)
@@ -88,12 +108,8 @@ class PostUpdateRejection:
                 raise ValueError(f"world model {path} is for {info['env_name']}, not {cfg.env.name}")
             print(f"[reject] world model: {path} (trained on {info.get('source_buffer')})",
                   flush=True)
-            if rc.wm_finetune_steps:
-                tx = optax.adam(rc.wm_finetune_lr)
-                self.wm_opt = jax.vmap(tx.init)(self.wm.params)
-                n = rc.wm_finetune_steps
-                self._wm_finetune = jax.jit(jax.vmap(
-                    lambda s, o, b, k: train_steps(self.wm_model, tx, s, o, b, k, n)))
+        if self.wm_model is not None:
+            self._build_wm_fns()
 
         self._check = jax.jit(self._build_check())
         policy, params = self.agent.policy, self.agent.actor_params
@@ -105,9 +121,108 @@ class PostUpdateRejection:
         if n != self.num_seeds:
             raise ValueError(f"{what} has {n} seeds, this run has {self.num_seeds}")
 
-    def due(self, step: int) -> bool:
+    # ------------------------------------------------------------------ world model
+    def _build_wm_fns(self):
+        rc, model, H = self.rc, self.wm_model, self.horizon
+        lr = rc.wm_finetune_lr or (model.cfg.lr if self.scratch else PRETRAINED_FINETUNE_LR)
+        self.refit = self.scratch if rc.wm_refit_normalizer is None else rc.wm_refit_normalizer
+        self._wm_tx = optax.adam(lr)
+        if rc.wm_finetune_steps:
+            n = rc.wm_finetune_steps
+            sample = buffer_sample
+            if rc.wm_recent_sampling:
+                sample = lambda b, k, bs: buffer_sample_recent(
+                    b, k, bs, rc.wm_recent_window, rc.wm_recent_fraction)
+            self._wm_finetune = jax.jit(jax.vmap(
+                lambda s, o, b, k: train_steps(model, self._wm_tx, s, o, b, k, n, sample)))
+            if self.wm is not None:
+                self.wm_opt = jax.vmap(self._wm_tx.init)(self.wm.params)
+        # Normalizer statistics read the whole buffer: one seed at a time keeps the
+        # [capacity, obs + act] temporaries small.
+        self._fit_norm = jax.jit(lambda buf: jax.lax.map(fit_normalizer, buf))
+        self._refit_norm = jax.jit(lambda wm, buf: jax.lax.map(
+            lambda x: model.renormalize(x[0], fit_normalizer(x[1])), (wm, buf)))
+        if self.scratch:
+            tx, n = optax.adam(model.cfg.lr), model.cfg.train_steps
+            init = lambda k, norm: model.init(k, norm)
+
+            def pretrain(norms, buf, k_init, k_fit):
+                states = jax.vmap(init)(k_init, norms)
+                opt = jax.vmap(tx.init)(states.params)
+                states, _, loss = jax.vmap(
+                    lambda s, o, b, k: train_steps(model, tx, s, o, b, k, n))(states, opt, buf, k_fit)
+                return states, loss
+
+            self._wm_pretrain = jax.jit(pretrain)
+
+        policy, params = self.agent.policy, self.agent.actor_params
+
+        def model_return(state, wm):
+            env = WorldModelEnv(model, wm)
+            return rollout_return(env, policy, params(state), env.init(self.ref_obs), H)[0]
+
+        self._model_return = jax.jit(jax.vmap(model_return))
+
+    def _wm_key(self, step: int, salt: int):
+        return jax.random.fold_in(jax.random.PRNGKey(self.cfg.seed + salt), step)
+
+    def _seed_keys(self, key):
+        return jax.random.split(key, self.num_seeds)
+
+    def _fidelity(self, agent_states) -> dict:
+        """The agent's return from s_I in the world model and in the true env."""
+        return {"model_return": np.asarray(self._model_return(agent_states, self.wm)),
+                "real_return": np.asarray(self._real_return(agent_states))}
+
+    def _update_wm(self, buffer, key) -> dict:
+        """Online fine-tuning, every K steps: refit the normalizer (optional), then
+        `wm_finetune_steps` gradient steps on this run's buffer."""
+        metrics = {}
+        if self.refit:
+            self.wm = self._refit_norm(self.wm, buffer)
+        if self.rc.wm_finetune_steps:
+            self.wm, self.wm_opt, loss = self._wm_finetune(
+                self.wm, self.wm_opt, buffer, self._seed_keys(key))
+            metrics["wm_loss"] = np.asarray(loss)
+        return metrics
+
+    def pretrain(self, trainer, step: int) -> dict:
+        """Fit a scratch world model on everything collected so far: normalizer, then
+        `wm.train_steps` steps on uniform minibatches."""
+        t0 = time.time()
+        buf = trainer.carry.buffer
+        k_init, k_fit = jax.random.split(self._wm_key(step, 30_000))
+        self.wm, loss = self._wm_pretrain(self._fit_norm(buf), buf, self._seed_keys(k_init),
+                                          self._seed_keys(k_fit))
+        if self.rc.wm_finetune_steps:
+            self.wm_opt = jax.vmap(self._wm_tx.init)(self.wm.params)
+        metrics = {"wm_pretrain_loss": np.asarray(loss), **self._fidelity(trainer.carry.agent)}
+        logged = trainer.logger.log_seeds(metrics, step, prefix="reject/")
+        trainer.logger.log({"reject/wm_pretrain_seconds": time.time() - t0}, step)
+        print(f"[reject] step {step:>8d} | world model fit on all data so far | loss "
+              f"{float(np.mean(loss)):.4f} | return model "
+              f"{metrics['model_return'].mean():.1f} vs real {metrics['real_return'].mean():.1f}"
+              f" | {time.time() - t0:.0f}s", flush=True)
+        return logged
+
+    # ------------------------------------------------------------------ schedule
+    def after_chunk(self, trainer, step: int) -> None:
+        """Called by the trainer after every jitted chunk; runs whatever is due at `step`."""
         k = step - self.cfg.start_training
-        return k > 0 and k % self.rc.interval == 0
+        delay = self.rc.first_check_delay
+        if k == delay:   # Algorithm 1 starts: every update so far is kept
+            self.anchor = _copy(trainer.carry.agent)
+            if self.scratch:
+                self.pretrain(trainer, step)
+        if k > delay and k % self.rc.interval == 0:
+            self.check(trainer, step)
+
+    def finish(self, trainer) -> None:
+        """End of training: save a world model learned during the run."""
+        if self.scratch and self.wm is not None:
+            path = save_world_model(self.wm_model, self.wm, trainer.run_dir / "world_model",
+                                    source_buffer="online", train_env_steps=trainer.step)
+            print(f"[reject] saved world model: {path}", flush=True)
 
     # ------------------------------------------------------------------ jitted check
     def _build_check(self):
@@ -176,13 +291,10 @@ class PostUpdateRejection:
     def check(self, trainer, step: int) -> dict:
         t0 = time.time()
         rc = self.rc
-        key = jax.random.fold_in(jax.random.PRNGKey(self.cfg.seed + 20_000), step)
-        k_wm, k_check = jax.random.split(key)
+        k_wm, k_check = jax.random.split(self._wm_key(step, 20_000))
         metrics = {}
-        if self.wm is not None and rc.wm_finetune_steps:
-            self.wm, self.wm_opt, loss = self._wm_finetune(
-                self.wm, self.wm_opt, trainer.carry.buffer, jax.random.split(k_wm, self.num_seeds))
-            metrics["wm_loss"] = np.asarray(loss)
+        if self.wm is not None:
+            metrics = self._update_wm(trainer.carry.buffer, k_wm)
 
         buf = {"real_buffer": trainer.carry.buffer, "sim_buffer": self.sim_buffer,
                "gaussian": None}[rc.perturbation]

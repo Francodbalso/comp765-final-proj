@@ -144,15 +144,55 @@ class RejectionConfig:
     because real transitions are the expensive resource here."""
     sim_buffer: Optional[str] = None
     """Buffer file for `perturbation=sim_buffer`. None: latest buffer_*.npz in `init_from`."""
+    wm_init: Literal["load", "scratch"] = "load"
+    """Where the `rollouts=wm` model comes from. `load`: a pretrained model (`world_model`).
+    `scratch`: no pretraining. A new model is fit on everything this run has collected when
+    `first_check_delay` ends (`wm.train_steps` steps), then fine-tuned online before each
+    check (`wm_finetune_steps`)."""
     world_model: Optional[str] = None
-    """World-model directory for `rollouts=wm`. None: `<init_from>/world_model`."""
+    """World-model directory for `wm_init=load`. None: `<init_from>/world_model`."""
+    wm: WorldModelConfig = field(default_factory=lambda: WorldModelConfig(train_steps=15_000))
+    """Architecture and initial fit of a `wm_init=scratch` model. `train_steps` is the
+    length of the initial fit (uniform minibatches from the whole buffer); `holdout` is
+    unused. A loaded model keeps its own architecture."""
     wm_finetune_steps: int = 0
     """World-model gradient steps on this run's replay buffer before each check (0 = frozen)."""
-    wm_finetune_lr: float = 1e-4
+    wm_finetune_lr: Optional[float] = None
+    """None: 1e-4 for a loaded (pretrained) model, `wm.lr` for a scratch model."""
+    wm_refit_normalizer: Optional[bool] = None
+    """Refit the model's normalization statistics on the whole current buffer before each
+    fine-tune. The first and last layers are adjusted so the refit itself does not change
+    any prediction. None: on for a scratch model, off for a loaded one (phase 1 behavior)."""
+    wm_recent_sampling: bool = False
+    """Bias online fine-tuning toward recent data: `wm_recent_fraction` of every minibatch
+    comes from the `wm_recent_window` newest transitions, the rest uniformly from the whole
+    buffer. The initial fit of a scratch model always samples uniformly."""
+    wm_recent_window: int = 10_000
+    wm_recent_fraction: float = 0.5
+    first_check_delay: int = 0
+    """Env steps after the warmup before Algorithm 1 starts; a multiple of K. During the delay
+    nothing is checked or fine-tuned, and every update is kept. At its end the anchor is set
+    to the current agent and a scratch world model is fit on all data so far. The first check
+    is K updates later. 0: all of this happens when the warmup ends. With other rollout
+    models it only delays the checks, so an oracle run can be matched to a WM run."""
     seed_batch: int = 2
     """Seeds whose 2N+1 rollouts run in parallel during a check. Lower it on GPU OOM."""
     rollout_chunk: Optional[int] = None
     """Policies rolled out in parallel per seed. None: all 2N+1 at once."""
+
+    def method_tag(self) -> Optional[str]:
+        """Short name of the Algorithm 1 variant for run names and wandb tags (None if off)."""
+        if not self.enabled:
+            return None
+        model = self.rollouts
+        if self.rollouts == "wm" and self.wm_init == "scratch":
+            model += "scratch"
+        if self.wm_finetune_steps:
+            model += f"ft{self.wm_finetune_steps}"
+        if self.rollouts == "wm" and self.wm_recent_sampling:
+            model += "rec"
+        tag = f"alg1-{model}-{self.perturbation}-K{self.interval}"
+        return tag + (f"-delay{self.first_check_delay}" if self.first_check_delay else "")
 
 
 @dataclass(frozen=True)
@@ -228,10 +268,23 @@ class TrainConfig:
         if rej.enabled:
             if rej.interval < 1:
                 raise ValueError("rejection.interval must be >= 1")
+            if rej.first_check_delay < 0 or rej.first_check_delay % rej.interval:
+                raise ValueError("rejection.first_check_delay must be a non-negative multiple "
+                                 f"of rejection.interval ({rej.interval})")
+            if rej.wm_recent_sampling and not (
+                    rej.wm_recent_window >= 1 and 0.0 < rej.wm_recent_fraction <= 1.0):
+                raise ValueError("rejection.wm_recent_sampling needs wm_recent_window >= 1 and "
+                                 "0 < wm_recent_fraction <= 1")
+            if rej.wm_init == "scratch":
+                if rej.rollouts != "wm":
+                    raise ValueError("rejection.wm_init='scratch' needs rejection.rollouts='wm'")
+                if rej.world_model is not None:
+                    raise ValueError("rejection.world_model is only used with wm_init='load'")
             needs_source = (rej.perturbation == "sim_buffer" and rej.sim_buffer is None) or (
-                rej.rollouts == "wm" and rej.world_model is None)
+                rej.rollouts == "wm" and rej.wm_init == "load" and rej.world_model is None)
             if needs_source and self.init_from is None:
                 raise ValueError("rejection needs a sim buffer / world model path: set it "
-                                 "explicitly or set init_from to the source run")
+                                 "explicitly, set init_from to the source run, or use "
+                                 "rejection.wm_init='scratch'")
             if rej.wm_finetune_steps and rej.rollouts != "wm":
                 raise ValueError("rejection.wm_finetune_steps needs rejection.rollouts='wm'")

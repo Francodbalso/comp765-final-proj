@@ -56,7 +56,7 @@ def _finetune_cfg(source_run, tmp_path, **rejection):
     return ft.finetune_config(args)
 
 
-@pytest.mark.parametrize("name", ["hopper", "walker2d"])
+@pytest.mark.parametrize("name", ["hopper", "walker2d", "halfcheetah"])
 def test_termination_rule_matches_env(name):
     env = make_base_env(EnvConfig(name=name))
     step, reset = jax.jit(env.step), jax.jit(env.reset)
@@ -68,7 +68,10 @@ def test_termination_rule_matches_env(name):
         assert float(TERMINATION[name](ns.obs)) == float(ns.done), f"step {i}"
         n_done += int(ns.done)
         s = reset(k) if ns.done else ns
-    assert n_done > 0  # the rule was exercised on real terminations
+    if name == "halfcheetah":
+        assert n_done == 0   # never terminates
+    else:
+        assert n_done > 0    # the rule was exercised on real terminations
 
 
 def test_finetune_inherits_source_and_loads_checkpoint(source_run, tmp_path):

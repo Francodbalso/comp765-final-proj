@@ -55,12 +55,28 @@ def buffer_add(buf: ReplayBuffer, tr: Dict[str, jax.Array]) -> ReplayBuffer:
     )
 
 
-def buffer_sample(buf: ReplayBuffer, key: jax.Array, batch_size: int) -> Batch:
-    idx = jax.random.randint(key, (batch_size,), 0, buf.size)
+def _gather(buf: ReplayBuffer, idx: jax.Array) -> Batch:
     return Batch(
         obs=buf.obs[idx], action=buf.action[idx], reward=buf.reward[idx],
         mask=buf.mask[idx], next_obs=buf.next_obs[idx],
     )
+
+
+def buffer_sample(buf: ReplayBuffer, key: jax.Array, batch_size: int) -> Batch:
+    return _gather(buf, jax.random.randint(key, (batch_size,), 0, buf.size))
+
+
+def buffer_sample_recent(buf: ReplayBuffer, key: jax.Array, batch_size: int, window: int,
+                         fraction: float) -> Batch:
+    """Minibatch biased toward recent data: round(fraction * batch_size) transitions are
+    drawn uniformly from the `window` newest ones, the rest uniformly from the whole buffer
+    (so recent transitions can appear in both parts)."""
+    n_recent = int(round(fraction * batch_size))
+    k_all, k_recent = jax.random.split(key)
+    anywhere = jax.random.randint(k_all, (batch_size - n_recent,), 0, buf.size)
+    age = jax.random.randint(k_recent, (n_recent,), 0, jnp.minimum(window, buf.size))
+    recent = (buf.ptr - 1 - age) % buf.capacity     # ptr is the next write slot of the ring
+    return _gather(buf, jnp.concatenate([anywhere, recent]))
 
 
 _ARRAY_FIELDS = ("obs", "action", "reward", "mask", "next_obs", "done", "q", "qd")

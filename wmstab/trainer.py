@@ -15,6 +15,7 @@ Design for extension:
 
 from __future__ import annotations
 
+import os
 import time
 from datetime import datetime
 from pathlib import Path
@@ -46,13 +47,24 @@ def _tree_where(cond, x, y):
     return jax.tree.map(lambda a, b: jnp.where(jnp.reshape(cond, cond.shape + (1,) * (a.ndim - cond.ndim)), a, b), x, y)
 
 
+def run_stamp() -> str:
+    """Timestamp for default run names, plus the SLURM job id when there is one, so jobs
+    that start in the same second never share a run directory."""
+    job = os.environ.get("SLURM_JOB_ID")
+    return f"{datetime.now():%Y%m%d-%H%M%S}" + (f"_j{job}" if job else "")
+
+
+def default_run_name(cfg: TrainConfig) -> str:
+    """`{env}_{algo}[_{alg1 tag}]_s{seed}_{stamp}`."""
+    tag = cfg.rejection.method_tag()
+    return f"{cfg.env.name}_{cfg.algo}{'_' + tag if tag else ''}_s{cfg.seed}_{run_stamp()}"
+
+
 class Trainer:
     def __init__(self, cfg: TrainConfig, logger: Logger | None = None):
         cfg.validate()
         self.cfg = cfg
-        self.run_name = cfg.run_name or (
-            f"{cfg.env.name}_{cfg.algo}_s{cfg.seed}_{datetime.now():%Y%m%d-%H%M%S}"
-        )
+        self.run_name = cfg.run_name or default_run_name(cfg)
         self.run_dir = Path(cfg.out_dir) / self.run_name
         self.run_dir.mkdir(parents=True, exist_ok=True)
         save_config(cfg, self.run_dir)
@@ -202,8 +214,8 @@ class Trainer:
                 metrics = self._window_metrics()
                 self.logger.log_seeds(metrics, self.step, prefix="train/")
             # Algorithm 1 before eval/checkpoint, so both see the accepted (or reverted) agent.
-            if self.rejection is not None and self.rejection.due(self.step):
-                self.rejection.check(self, self.step)
+            if self.rejection is not None:
+                self.rejection.after_chunk(self, self.step)
             if self.step % cfg.eval_interval == 0 or self.step == cfg.total_steps:
                 self.evaluate()
             if self.step in cfg.checkpoint_steps or self.step == cfg.total_steps:
@@ -254,6 +266,8 @@ class Trainer:
         cfg = self.cfg
         print(f"[wmstab] run dir: {self.run_dir}")
         self.train_steps(cfg.total_steps - self.step)
+        if self.rejection is not None:
+            self.rejection.finish(self)
         if cfg.save_buffer:
             print(f"[wmstab] saved buffer: {self.save_buffer()}")
         self.logger.finish()

@@ -23,7 +23,6 @@ Examples (real systems chosen in the README):
 from __future__ import annotations
 
 import dataclasses
-from datetime import datetime
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -31,7 +30,7 @@ import tyro
 
 from wmstab.checkpoint import load_config
 from wmstab.config import PhysicsConfig, RejectionConfig, TrainConfig, WandbConfig
-from wmstab.trainer import Trainer
+from wmstab.trainer import Trainer, run_stamp
 
 
 @dataclasses.dataclass
@@ -63,10 +62,7 @@ class FinetuneArgs:
 
 
 def method_tag(rc: RejectionConfig) -> str:
-    if not rc.enabled:
-        return "direct"
-    model = rc.rollouts + (f"ft{rc.wm_finetune_steps}" if rc.wm_finetune_steps else "")
-    return f"alg1-{model}-{rc.perturbation}-K{rc.interval}"
+    return rc.method_tag() or "direct"
 
 
 def finetune_config(args: FinetuneArgs) -> TrainConfig:
@@ -75,7 +71,7 @@ def finetune_config(args: FinetuneArgs) -> TrainConfig:
         print("[finetune] WARNING: physics is nominal, i.e. fine-tuning in the sim", flush=True)
     tag = method_tag(args.rejection)
     src_name = Path(args.init_from).name
-    run_name = args.run_name or f"{src_name}_ft-{tag}_{datetime.now():%Y%m%d-%H%M%S}"
+    run_name = args.run_name or f"{src_name}_ft-{tag}_{run_stamp()}"
     wandb = args.wandb
     if wandb.group is None:
         wandb = dataclasses.replace(wandb, group=f"{src.env.name}_finetune")

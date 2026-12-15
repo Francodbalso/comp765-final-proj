@@ -7,7 +7,8 @@ Design (see `WorldModelConfig`):
     deterministic like the simulator. Post-update return distributions then reflect only
     the policy perturbations, as in the paper.
   * Terminations are not learned: hopper/walker2d failures are a known function of the next
-    observation (`TERMINATION`, copied from Brax's defaults), as in MBPO.
+    observation (`TERMINATION`, copied from Brax's defaults), as in MBPO. halfcheetah never
+    terminates. Other envs need a rule here before they can use world-model rollouts.
   * As with the agents, `WorldModel` holds only the network definition. Parameters and
     normalization statistics live in a `WorldModelState` pytree, so states can be vmapped
     over seeds and passed as traced inputs to jitted code (e.g. after online fine-tuning).
@@ -21,7 +22,7 @@ from __future__ import annotations
 import dataclasses
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import flax.linen as nn
 import jax
@@ -113,6 +114,26 @@ class WorldModel:
         params = jax.vmap(lambda k: self.net.init(k, x)["params"])(keys)
         return WorldModelState(params=params, norm=norm)
 
+    def renormalize(self, state: WorldModelState, norm: Normalizer) -> WorldModelState:
+        """Swap in new normalization statistics without changing any prediction.
+
+        The first layer absorbs the change of input statistics and the last layer the change
+        of output statistics (exact up to float round-off). With in = (x - m) / s:
+          first layer: W' = diag(s_new / s_old) W,   b' = b + ((m_new - m_old) / s_old) W;
+          last layer:  W' = W diag(so_old / so_new), b' = (b so_old + mo_old - mo_new) / so_new.
+        """
+        old = state.norm
+        params = dict(state.params)
+        first, last = "Dense_0", f"Dense_{len(self.cfg.hidden_dims)}"
+        w, b = params[first]["kernel"], params[first]["bias"]          # [E, in, h], [E, h]
+        shift = (norm.in_mean - old.in_mean) / old.in_std
+        params[first] = {"kernel": w * (norm.in_std / old.in_std)[None, :, None],
+                         "bias": b + jnp.einsum("i,eih->eh", shift, w)}
+        w, b = params[last]["kernel"], params[last]["bias"]            # [E, h, out], [E, out]
+        params[last] = {"kernel": w * (old.out_std / norm.out_std),
+                        "bias": (b * old.out_std + old.out_mean - norm.out_mean) / norm.out_std}
+        return WorldModelState(params=params, norm=norm)
+
     def predict(self, state: WorldModelState, obs, action):
         """Ensemble-mean (next_obs, reward). Works for one transition or batched leading dims."""
         n = state.norm
@@ -141,17 +162,19 @@ class WorldModel:
 
 
 def train_steps(model: WorldModel, tx: optax.GradientTransformation, state: WorldModelState,
-                opt_state, buffer: ReplayBuffer, key, num_steps: int):
+                opt_state, buffer: ReplayBuffer, key, num_steps: int,
+                sample: Callable = buffer_sample):
     """`num_steps` gradient steps on minibatches from `buffer` (one seed; vmap over seeds).
 
-    Returns (state, opt_state, mean per-member loss). Normalization stays fixed, so a model
-    fine-tuned on new data keeps the statistics it was pretrained with.
+    `sample(buffer, key, batch_size)` draws each member's minibatch (default: uniform).
+    Returns (state, opt_state, mean per-member loss). Normalization stays fixed here; refit it
+    beforehand with `WorldModel.renormalize(state, fit_normalizer(buffer))` if wanted.
     """
     E, B = model.cfg.ensemble_size, model.cfg.batch_size
 
     def body(carry, k):
         params, opt = carry
-        batch = jax.vmap(lambda kk: buffer_sample(buffer, kk, B))(jax.random.split(k, E))
+        batch = jax.vmap(lambda kk: sample(buffer, kk, B))(jax.random.split(k, E))
         loss, grads = jax.value_and_grad(model.loss)(params, state.norm, batch)
         updates, opt = tx.update(grads, opt, params)
         return (optax.apply_updates(params, updates), opt), loss / E
